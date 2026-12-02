@@ -1,0 +1,461 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Treadmill World</title>
+<style>
+  :root { --ink:#fff; --panel:rgba(12,16,22,.62); --accent:#ff5a1f; }
+  * { box-sizing:border-box; }
+  html,body { margin:0; height:100%; overflow:hidden; background:#9cc7e8; color:var(--ink);
+    font:16px/1.3 -apple-system, BlinkMacSystemFont, "SF Pro Text", Helvetica, Arial, sans-serif;
+    -webkit-user-select:none; user-select:none; touch-action:manipulation; }
+  canvas { display:block; }
+  .bar { position:fixed; left:0; right:0; display:flex; gap:10px; flex-wrap:wrap; align-items:center;
+    padding:calc(env(safe-area-inset-top) + 12px) calc(env(safe-area-inset-right) + 14px) 12px calc(env(safe-area-inset-left) + 14px); pointer-events:none; }
+  .bar.top { top:0; }
+  .bar > * { pointer-events:auto; }
+  button, label.btn { appearance:none; border:0; border-radius:12px; min-height:44px; padding:0 16px;
+    background:var(--panel); color:var(--ink); font:600 15px/44px inherit; font-family:inherit;
+    -webkit-backdrop-filter:blur(10px); backdrop-filter:blur(10px); cursor:pointer; }
+  button.primary { background:var(--accent); }
+  button.connected { background:#1f9d55; }
+  label.btn input { display:none; }
+  #status { background:var(--panel); border-radius:12px; padding:0 14px; line-height:44px; font-size:14px;
+    -webkit-backdrop-filter:blur(10px); backdrop-filter:blur(10px); max-width:46ch; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .hud { position:fixed; left:50%; transform:translateX(-50%); bottom:calc(env(safe-area-inset-bottom) + 16px);
+    display:flex; gap:6px; background:var(--panel); border-radius:18px; padding:10px 8px;
+    -webkit-backdrop-filter:blur(12px); backdrop-filter:blur(12px); }
+  .stat { min-width:118px; text-align:center; padding:0 10px; }
+  .stat b { display:block; font:700 40px/1.05 -apple-system, "SF Pro Display", Helvetica, sans-serif; font-variant-numeric:tabular-nums; }
+  .stat span { font-size:13px; opacity:.8; }
+  #demo { position:fixed; right:calc(env(safe-area-inset-right) + 14px); bottom:calc(env(safe-area-inset-bottom) + 120px);
+    background:var(--panel); border-radius:14px; padding:10px 14px; display:flex; gap:10px; align-items:center; font-size:14px;
+    -webkit-backdrop-filter:blur(10px); backdrop-filter:blur(10px); }
+  #demo input { width:180px; }
+  #demo.hidden { display:none; }
+  @media (max-width:700px){ .stat{min-width:80px} .stat b{font-size:28px} }
+</style>
+</head>
+<body>
+<div class="bar top">
+  <button id="connectBtn" class="primary">Connect treadmill</button>
+  <label class="btn">Load Blender world (.glb)<input id="fileIn" type="file" accept=".glb,.gltf,model/gltf-binary"></label>
+  <button id="camBtn">Camera: chase</button>
+  <button id="trackBtn">400 m track</button>
+  <button id="resetBtn">Reset run</button>
+  <div id="status">Not connected — use the demo slider to test</div>
+</div>
+
+<div id="demo">Demo speed <input id="demoSpeed" type="range" min="0" max="12" step="0.1" value="0"><span id="demoVal">0.0 mph</span></div>
+
+<div class="hud">
+  <div class="stat"><b id="sSpeed">0.0</b><span>mph</span></div>
+  <div class="stat"><b id="sPace">--:--</b><span>min / mi</span></div>
+  <div class="stat"><b id="sDist">0.00</b><span>miles</span></div>
+  <div class="stat"><b id="sTime">0:00</b><span>time</span></div>
+  <div class="stat"><b id="sIncl">0.0</b><span>incline %</span></div>
+</div>
+
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+} }
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
+
+const KMH_TO_MS = 1 / 3.6;
+const M_PER_MILE = 1609.344;
+const $ = id => document.getElementById(id);
+
+const run = { targetKmh: 0, kmh: 0, incline: 0, distM: 0, timeS: 0, connected: false };
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+document.body.prepend(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x9cc7e8);
+scene.fog = new THREE.Fog(0x9cc7e8, 60, 400);
+
+const camera = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.1, 2000);
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+scene.add(new THREE.HemisphereLight(0xdfefff, 0x4a5a3a, 1.1));
+const sun = new THREE.DirectionalLight(0xfff2dd, 2.2);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -30, right: 30, top: 30, bottom: -30, near: 1, far: 200 });
+scene.add(sun, sun.target);
+
+const runner = new THREE.Group();
+const body = new THREE.Mesh(
+  new THREE.BoxGeometry(0.6, 1.8, 0.4),
+  new THREE.MeshStandardMaterial({ color: 0xff5a1f, roughness: 0.45 })
+);
+body.position.y = 0.9;
+body.castShadow = true;
+runner.add(body);
+scene.add(runner);
+
+let world = null, path = null, pathLen = 1;
+
+function setPath(points, closed) {
+  path = new THREE.CatmullRomCurve3(points, closed, 'centripetal');
+  path.arcLengthDivisions = Math.max(200, points.length * 20);
+  path.updateArcLengths();
+  pathLen = path.getLength();
+}
+
+function clearWorld() {
+  if (!world) return;
+  scene.remove(world);
+  world.traverse(o => { o.geometry?.dispose?.(); });
+  world = null;
+}
+
+function buildDefaultWorld() {
+  // Standard 400 m oval: straights 84.39 m, lane-1 inner radius 36.5 m, lanes 1.22 m,
+  // running line 0.30 m out -> 2*84.39 + 2*PI*36.8 = 400.0 m
+  clearWorld();
+  world = new THREE.Group();
+  const L = 84.39, R0 = 36.5, LANE = 1.22, LANES = 8, ROUT = R0 + LANE * LANES;
+
+  const stad = (r, seg, f, y = 0) => {
+    if (seg === 0) return new THREE.Vector3(-L / 2 + f * L, y, r);
+    if (seg === 1) { const a = f * Math.PI; return new THREE.Vector3(L / 2 + r * Math.sin(a), y, r * Math.cos(a)); }
+    if (seg === 2) return new THREE.Vector3(L / 2 - f * L, y, -r);
+    const a = f * Math.PI; return new THREE.Vector3(-L / 2 - r * Math.sin(a), y, -r * Math.cos(a));
+  };
+  const ribbon = (r0, r1, y, mat) => {
+    const pos = [], idx = [], N = 64;
+    let k = 0;
+    for (let s = 0; s < 4; s++) for (let i = 0; i <= N; i++) {
+      const a = stad(r0, s, i / N, y), b = stad(r1, s, i / N, y);
+      pos.push(a.x, a.y, a.z, b.x, b.y, b.z);
+      if (i < N) idx.push(k, k + 2, k + 1, k + 1, k + 2, k + 3);
+      k += 2;
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    g.setIndex(idx); g.computeVertexNormals();
+    const m = new THREE.Mesh(g, mat); m.receiveShadow = true;
+    world.add(m);
+  };
+
+  const ground = new THREE.Mesh(new THREE.PlaneGeometry(1200, 1200), new THREE.MeshStandardMaterial({ color: 0x6f9a4e, roughness: 1 }));
+  ground.rotation.x = -Math.PI / 2; ground.receiveShadow = true;
+  world.add(ground);
+
+  const dbl = m => (m.side = THREE.DoubleSide, m);
+  ribbon(0.01, R0, 0.01, dbl(new THREE.MeshStandardMaterial({ color: 0x4f8f3a, roughness: 1 })));
+  ribbon(R0, ROUT, 0.02, dbl(new THREE.MeshStandardMaterial({ color: 0xb8462f, roughness: 0.9 })));
+  ribbon(ROUT, ROUT + 3, 0.015, dbl(new THREE.MeshStandardMaterial({ color: 0x9a9a92, roughness: 1 })));
+  const white = dbl(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.6 }));
+  for (let i = 0; i <= LANES; i++) { const r = R0 + i * LANE; ribbon(r - 0.025, r + 0.025, 0.03, white); }
+
+  const sf = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.01, LANE * LANES), white);
+  sf.position.set(-L / 2, 0.035, R0 + LANE * LANES / 2);
+  world.add(sf);
+
+  const curb = new THREE.MeshStandardMaterial({ color: 0xeeeeee });
+  for (let s = 0; s < 4; s++) for (let i = 0; i < 40; i++) {
+    const p = stad(R0 - 0.06, s, (i + 0.5) / 40, 0.05);
+    const c = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.1, 0.12), curb);
+    c.position.copy(p); world.add(c);
+  }
+
+  const pts = [];
+  for (let s = 0; s < 4; s++) for (let i = 0; i < 60; i++) pts.push(stad(R0 + 0.3, s, i / 60, 0));
+  setPath(pts, true);
+
+  const trunkG = new THREE.CylinderGeometry(0.25, 0.35, 2, 6), leafG = new THREE.ConeGeometry(2, 5, 7);
+  const trunkM = new THREE.MeshStandardMaterial({ color: 0x6b4a2b }), leafM = new THREE.MeshStandardMaterial({ color: 0x2f6b3a, flatShading: true });
+  let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  for (let i = 0; i < 140; i++) {
+    const p = stad(ROUT + 14 + rnd() * 40, Math.floor(rnd() * 4), rnd());
+    const s = 0.7 + rnd() * 0.9;
+    const tr = new THREE.Mesh(trunkG, trunkM); tr.position.set(p.x, s, p.z); tr.scale.setScalar(s); tr.castShadow = true;
+    const lf = new THREE.Mesh(leafG, leafM); lf.position.set(p.x, 4.2 * s, p.z); lf.scale.setScalar(s); lf.castShadow = true;
+    world.add(tr, lf);
+  }
+  const standM = new THREE.MeshStandardMaterial({ color: 0x8a96a3 });
+  for (let row = 0; row < 8; row++) {
+    const st = new THREE.Mesh(new THREE.BoxGeometry(70, 0.5 + row * 0.5, 1.2), standM);
+    st.position.set(0, (0.5 + row * 0.5) / 2, ROUT + 5 + row * 1.2);
+    st.castShadow = st.receiveShadow = true; world.add(st);
+  }
+
+  scene.add(world);
+  setStatus(run.connected ? statusConnected() : `400 m track ready (path ${pathLen.toFixed(1)} m) — load your .glb any time`);
+}
+
+// Blender path: empties named Path.001, Path.002... (in order), or a mesh named "Path".
+function loadGLB(arrayBuffer, name = 'world') {
+  const loader = new GLTFLoader();
+  const draco = new DRACOLoader();
+  draco.setDecoderPath('https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/libs/draco/gltf/');
+  loader.setDRACOLoader(draco);
+  setStatus('Loading ' + name + '…');
+  loader.parse(arrayBuffer, '', gltf => {
+    clearWorld();
+    world = gltf.scene;
+    world.updateMatrixWorld(true);
+
+    const numbered = [];
+    let pathMesh = null;
+    world.traverse(o => {
+      const m = /^path[._\s-]?(\d+)$/i.exec(o.name);
+      if (m) numbered.push({ n: parseInt(m[1], 10), o });
+      else if (/^path$/i.test(o.name) && (o.isMesh || o.isLine || o.isPoints)) pathMesh = o;
+      if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; }
+    });
+
+    let pts = [];
+    if (numbered.length >= 2) {
+      numbered.sort((a, b) => a.n - b.n);
+      pts = numbered.map(({ o }) => o.getWorldPosition(new THREE.Vector3()));
+      numbered.forEach(({ o }) => { if (o.isMesh) o.visible = false; });
+    } else if (pathMesh) {
+      const a = pathMesh.geometry.attributes.position;
+      for (let i = 0; i < a.count; i++) pts.push(new THREE.Vector3().fromBufferAttribute(a, i).applyMatrix4(pathMesh.matrixWorld));
+      pts = pts.filter((p, i) => i === 0 || p.distanceTo(pts[i - 1]) > 0.01);
+      pathMesh.visible = false;
+    }
+
+    if (pts.length >= 2) {
+      const closed = pts.length > 2 && pts[0].distanceTo(pts[pts.length - 1]) < 3;
+      if (closed && pts[0].distanceTo(pts[pts.length - 1]) < 0.01) pts.pop();
+      setPath(pts, closed);
+    } else {
+      const box = new THREE.Box3().setFromObject(world);
+      const c = box.getCenter(new THREE.Vector3()), s = box.getSize(new THREE.Vector3());
+      const rx = Math.max(s.x * 0.35, 10), rz = Math.max(s.z * 0.35, 10), y = box.min.y;
+      const loop = [];
+      for (let i = 0; i < 16; i++) { const a = i / 16 * Math.PI * 2; loop.push(new THREE.Vector3(c.x + Math.cos(a) * rx, y, c.z + Math.sin(a) * rz)); }
+      setPath(loop, true);
+    }
+
+    scene.add(world);
+    run.distM = 0;
+    const miles = (pathLen / M_PER_MILE).toFixed(2);
+    setStatus(`${name}: path ${miles} mi${pts.length >= 2 ? '' : ' (no Path found — using an auto loop)'}`);
+  }, err => {
+    console.error(err);
+    setStatus('Could not load that file: ' + (err.message || err));
+  });
+}
+
+$('fileIn').addEventListener('change', async e => {
+  const f = e.target.files[0]; if (!f) return;
+  const buf = await f.arrayBuffer();
+  loadGLB(buf, f.name);
+  saveWorld(buf, f.name);
+  e.target.value = '';
+});
+
+function idb() {
+  return new Promise((res, rej) => {
+    const r = indexedDB.open('treadmill-world', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('kv');
+    r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+  });
+}
+async function saveWorld(buf, name) {
+  try { const db = await idb(); const tx = db.transaction('kv', 'readwrite'); tx.objectStore('kv').put({ buf, name }, 'world'); } catch (e) {}
+}
+async function restoreWorld() {
+  try {
+    const db = await idb();
+    const v = await new Promise(r => { const q = db.transaction('kv').objectStore('kv').get('world'); q.onsuccess = () => r(q.result); q.onerror = () => r(null); });
+    if (v?.buf) { loadGLB(v.buf, v.name); return true; }
+  } catch (e) {}
+  return false;
+}
+
+const FTMS = 0x1826, TREADMILL_DATA = 0x2acd;
+let btDevice = null;
+
+function statusConnected() { return 'Connected: ' + (btDevice?.name || 'treadmill'); }
+
+function parseTreadmillData(dv) {
+  let o = 0;
+  const flags = dv.getUint16(o, true); o += 2;
+  const out = {};
+  if (!(flags & 0x0001)) { out.kmh = dv.getUint16(o, true) / 100; o += 2; }
+  if (flags & 0x0002) o += 2;
+  if (flags & 0x0004) { out.distM = dv.getUint16(o, true) | (dv.getUint8(o + 2) << 16); o += 3; }
+  if (flags & 0x0008) { out.incline = dv.getInt16(o, true) / 10; o += 4; }
+  return out;
+}
+
+async function connect() {
+  if (!navigator.bluetooth) {
+    setStatus('No Web Bluetooth here. On iPad, open this page in the Bluefy browser.');
+    return;
+  }
+  try {
+    setStatus('Choose your treadmill…');
+    btDevice = await navigator.bluetooth.requestDevice({ filters: [{ services: [FTMS] }] });
+    btDevice.addEventListener('gattserverdisconnected', onDisconnect);
+    await startNotifications();
+  } catch (e) {
+    console.error(e);
+    setStatus(e.name === 'NotFoundError' ? 'No treadmill selected' : 'Bluetooth error: ' + e.message);
+  }
+}
+
+async function startNotifications() {
+  setStatus('Connecting to ' + (btDevice.name || 'treadmill') + '…');
+  const server = await btDevice.gatt.connect();
+  const svc = await server.getPrimaryService(FTMS);
+  const ch = await svc.getCharacteristic(TREADMILL_DATA);
+  ch.addEventListener('characteristicvaluechanged', ev => {
+    const d = parseTreadmillData(ev.target.value);
+    if (d.kmh !== undefined) run.targetKmh = d.kmh;
+    if (d.incline !== undefined) run.incline = d.incline;
+  });
+  await ch.startNotifications();
+  run.connected = true;
+  $('connectBtn').textContent = 'Connected';
+  $('connectBtn').classList.add('connected');
+  $('demo').classList.add('hidden');
+  setStatus(statusConnected());
+  requestWakeLock();
+}
+
+async function onDisconnect() {
+  run.connected = false; run.targetKmh = 0;
+  $('connectBtn').textContent = 'Reconnect';
+  $('connectBtn').classList.remove('connected');
+  setStatus('Treadmill disconnected — retrying…');
+  for (let i = 0; i < 3; i++) {
+    try { await startNotifications(); return; } catch (e) { await new Promise(r => setTimeout(r, 1500)); }
+  }
+  setStatus('Treadmill disconnected — tap Reconnect');
+  $('demo').classList.remove('hidden');
+}
+
+$('connectBtn').addEventListener('click', () => {
+  if (btDevice && !run.connected) startNotifications().catch(() => connect());
+  else if (!run.connected) connect();
+});
+
+let wakeLock = null;
+async function requestWakeLock() {
+  try { wakeLock = await navigator.wakeLock?.request('screen'); } catch (e) {}
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && run.connected) requestWakeLock(); });
+
+$('demoSpeed').addEventListener('input', e => {
+  const mph = parseFloat(e.target.value);
+  $('demoVal').textContent = mph.toFixed(1) + ' mph';
+  if (!run.connected) run.targetKmh = mph * 1.609344;
+});
+
+const camModes = ['chase', 'side', 'overhead', 'first-person'];
+let camMode = 0;
+$('camBtn').addEventListener('click', () => {
+  camMode = (camMode + 1) % camModes.length;
+  $('camBtn').textContent = 'Camera: ' + camModes[camMode];
+  body.visible = camModes[camMode] !== 'first-person';
+});
+$('trackBtn').addEventListener('click', () => { buildDefaultWorld(); run.distM = 0; run.timeS = 0; });
+$('resetBtn').addEventListener('click', () => { run.distM = 0; run.timeS = 0; });
+
+function setStatus(t) { $('status').textContent = t; }
+
+function fmtTime(s) {
+  s = Math.floor(s);
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(sec).padStart(2, '0');
+}
+let hudT = 0;
+function updateHUD() {
+  const mph = run.kmh / 1.609344;
+  $('sSpeed').textContent = mph.toFixed(1);
+  $('sPace').textContent = mph > 0.5 ? fmtTime(3600 / mph) : '--:--';
+  $('sDist').textContent = (run.distM / M_PER_MILE).toFixed(2);
+  $('sTime').textContent = fmtTime(run.timeS);
+  $('sIncl').textContent = run.incline.toFixed(1);
+}
+
+const clock = new THREE.Clock();
+const camPos = new THREE.Vector3(), camLook = new THREE.Vector3();
+const tmp = new THREE.Vector3(), up = new THREE.Vector3(0, 1, 0);
+let stridePhase = 0, firstFrame = true;
+
+function pointAtDistance(d) {
+  const u = ((d % pathLen) + pathLen) % pathLen / pathLen;
+  return { p: path.getPointAt(u), t: path.getTangentAt(u) };
+}
+
+function tick() {
+  const dt = Math.min(clock.getDelta(), 0.1);
+
+  run.kmh += (run.targetKmh - run.kmh) * Math.min(1, dt * 2.5);
+  if (run.kmh < 0.05) run.kmh = 0;
+  const ms = run.kmh * KMH_TO_MS;
+  run.distM += ms * dt;
+  if (ms > 0) run.timeS += dt;
+
+  if (path) {
+    const { p, t } = pointAtDistance(run.distM);
+    const flatT = tmp.set(t.x, 0, t.z).normalize();
+
+    stridePhase += dt * (ms > 0 ? 2.4 + ms * 0.12 : 0) * Math.PI * 2;
+    const bob = ms > 0 ? Math.abs(Math.sin(stridePhase / 2)) * Math.min(0.12, ms * 0.03) : 0;
+    runner.position.set(p.x, p.y + bob, p.z);
+    runner.rotation.y = Math.atan2(flatT.x, flatT.z);
+    body.rotation.x = Math.min(0.18, ms * 0.04);
+
+    const side = new THREE.Vector3(-flatT.z, 0, flatT.x);
+    const mode = camModes[camMode];
+    let want, look;
+    if (mode === 'chase') {
+      want = p.clone().addScaledVector(flatT, -6).addScaledVector(up, 3);
+      look = p.clone().addScaledVector(flatT, 5).addScaledVector(up, 1.2);
+    } else if (mode === 'side') {
+      want = p.clone().addScaledVector(side, 7).addScaledVector(up, 1.8).addScaledVector(flatT, 1);
+      look = p.clone().addScaledVector(up, 1);
+    } else if (mode === 'overhead') {
+      want = p.clone().addScaledVector(up, 28).addScaledVector(flatT, -10);
+      look = p.clone().addScaledVector(flatT, 6);
+    } else {
+      want = p.clone().addScaledVector(up, 1.65 + bob);
+      look = want.clone().addScaledVector(t, 10);
+    }
+    if (firstFrame) { camPos.copy(want); camLook.copy(look); firstFrame = false; }
+    const k = mode === 'first-person' ? 1 : Math.min(1, dt * 4);
+    camPos.lerp(want, k); camLook.lerp(look, k);
+    camera.position.copy(camPos); camera.lookAt(camLook);
+
+    sun.position.set(p.x + 40, p.y + 80, p.z + 25);
+    sun.target.position.copy(p);
+  }
+
+  hudT += dt;
+  if (hudT > 0.2) { hudT = 0; updateHUD(); }
+
+  renderer.render(scene, camera);
+  requestAnimationFrame(tick);
+}
+
+buildDefaultWorld();
+restoreWorld();
+tick();
+</script>
+</body>
+</html>
