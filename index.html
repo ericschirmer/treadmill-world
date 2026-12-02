@@ -454,7 +454,10 @@ function tick() {
 }
 
 buildDefaultWorld();
-restoreWorld();
+fetch('world.glb', { cache: 'no-cache' })
+  .then(r => r.ok ? r.arrayBuffer() : Promise.reject())
+  .then(buf => loadGLB(buf, 'world.glb'))
+  .catch(() => restoreWorld());
 tick();
 </script>
 </body>
